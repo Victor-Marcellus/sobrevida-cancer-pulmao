@@ -1,0 +1,240 @@
+---
+title: "Sobrevida de pacientes com câncer de pulmão avançado"
+subtitle: "Análise descritiva e regressão de Cox"
+author: "Víctor Marcellus | Análise de dados, graduando em Estatística"
+date: today
+date-format: "DD/MM/YYYY"
+lang: pt-BR
+format:
+  html:
+    embed-resources: true
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+# Pacotes (o survival já vem instalado com o R)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(survival)
+
+# Funções auxiliares para escrever números no padrão brasileiro
+br <- function(x, casas = 1) {
+  formatC(x, format = "f", digits = casas, big.mark = ".", decimal.mark = ",")
+}
+fmt_p <- function(p) ifelse(p < 0.001, "< 0,001", br(p, 3))
+evid <- function(p) ifelse(p < 0.05, "há evidência de", "não há evidência de")
+
+# Dados: pacientes com câncer de pulmão avançado (survival::lung)
+dados <- survival::lung %>%
+  mutate(
+    sexo = factor(sex, levels = 1:2, labels = c("Homens", "Mulheres")),
+    obito = as.integer(status == 2),   # 1 = óbito, 0 = censurado (ainda vivo no fim do acompanhamento)
+    meses = time / 30.44               # tempo de acompanhamento em meses
+  )
+
+cor_sexo <- c("Homens" = "#12355B", "Mulheres" = "#FFC857")
+
+# Sobrevida (Kaplan-Meier): geral e por sexo
+fit_geral <- survfit(Surv(meses, obito) ~ 1, data = dados)
+fit_sexo  <- survfit(Surv(meses, obito) ~ sexo, data = dados)
+med_geral <- summary(fit_geral)$table
+med_sexo  <- as.data.frame(summary(fit_sexo)$table)
+
+# Teste log-rank entre os sexos
+lr <- survdiff(Surv(meses, obito) ~ sexo, data = dados)
+p_lr <- 1 - pchisq(lr$chisq, df = length(lr$n) - 1)
+
+# Regressão de Cox: idade, sexo e estado funcional (ECOG)
+cox <- coxph(Surv(meses, obito) ~ age + sexo + ph.ecog, data = dados)
+cs <- summary(cox)
+coefs <- cs$coefficients
+ci <- cs$conf.int
+zph <- cox.zph(cox)
+p_zph <- zph$table["GLOBAL", "p"]
+
+hr  <- function(termo) ci[termo, "exp(coef)"]
+hr_ic <- function(termo) paste0(br(ci[termo, "exp(coef)"], 2), ", IC 95%: ",
+                               br(ci[termo, "lower .95"], 2), " a ", br(ci[termo, "upper .95"], 2))
+p_cox <- function(termo) coefs[termo, "Pr(>|z|)"]
+dir_hr <- function(termo) ifelse(hr(termo) < 1, "menor", "maior")
+pct_hr <- function(termo) br(abs(1 - hr(termo)) * 100, 0)
+
+n_total <- nrow(dados)
+n_obitos <- sum(dados$obito)
+```
+
+## Pergunta principal
+
+**Quanto tempo sobrevivem pacientes com câncer de pulmão avançado, e a sobrevida difere entre homens e mulheres depois de considerar a idade e o estado funcional do paciente?**
+
+O relatório tem duas partes: uma **descrição** do perfil dos pacientes e do acompanhamento (serviço A) e uma **análise para responder à pergunta**, com curvas de sobrevida, teste de hipótese e regressão (serviço B).
+
+## Principais resultados
+
+- **Pacientes:** `r n_total` pacientes, dos quais `r n_obitos` (`r br(n_obitos / n_total * 100)`%) morreram durante o acompanhamento. O restante ainda estava vivo no fim do estudo.
+- **Sobrevida mediana:** `r br(med_geral["median"])` meses no total (IC 95%: `r br(med_geral["0.95LCL"])` a `r br(med_geral["0.95UCL"])`). Entre os homens, `r br(med_sexo["sexo=Homens", "median"])` meses; entre as mulheres, `r br(med_sexo["sexo=Mulheres", "median"])` meses.
+- **Homens e mulheres (teste log-rank):** `r evid(p_lr)` diferença nas curvas de sobrevida (valor-p `r fmt_p(p_lr)`).
+- **Depois de considerar idade e estado funcional (regressão de Cox):**
+  - **Sexo:** o risco estimado de óbito das mulheres foi `r pct_hr("sexoMulheres")`% `r dir_hr("sexoMulheres")` que o dos homens (razão de riscos `r hr_ic("sexoMulheres")`; valor-p `r fmt_p(p_cox("sexoMulheres"))`).
+  - **Estado funcional (ECOG):** cada ponto a mais na escala está associado a um risco `r pct_hr("ph.ecog")`% `r dir_hr("ph.ecog")` (razão de riscos `r hr_ic("ph.ecog")`; valor-p `r fmt_p(p_cox("ph.ecog"))`).
+  - **Idade:** `r evid(p_cox("age"))` associação com a sobrevida (razão de riscos por ano `r hr_ic("age")`; valor-p `r fmt_p(p_cox("age"))`).
+
+## Dados
+
+Os dados são de pacientes com câncer de pulmão avançado acompanhados pelo North Central Cancer Treatment Group (NCCTG), nos Estados Unidos, e estão disponíveis no pacote `survival` do R (conjunto `lung`). Foram usadas estas informações de cada paciente:
+
+- **Tempo de acompanhamento** (em dias, convertido aqui para meses) e se o paciente **morreu** ou ainda estava vivo ao fim do acompanhamento (esses casos são chamados de **censurados**).
+- **Idade** e **sexo**.
+- **Estado funcional (ECOG)**, avaliado pelo médico: 0 = totalmente ativo; 1 = tem sintomas, mas anda sem ajuda; 2 = fica na cama menos da metade do dia; 3 = fica na cama mais da metade do dia.
+- **Perda de peso** nos últimos 6 meses, em quilos.
+
+## Método
+
+Em estudos de sobrevida, nem todos os pacientes morrem durante o acompanhamento. Quem estava vivo ao fim é **censurado**: sabemos que viveu pelo menos até aquele momento. Por isso se usam métodos próprios, e não médias comuns.
+
+**Curvas de sobrevida (Kaplan-Meier).** A probabilidade de sobreviver além do tempo $t$ é estimada por
+
+$$
+\hat{S}(t) = \prod_{t_i \le t} \left(1 - \frac{d_i}{n_i}\right)
+$$
+
+em que $d_i$ é o número de óbitos no tempo $t_i$ e $n_i$ é o número de pacientes ainda em risco nesse momento. A **mediana** é o tempo em que a curva cruza 50%.
+
+**Teste log-rank.** Compara as curvas de dois grupos (aqui, homens e mulheres). A hipótese nula é que as duas curvas são iguais. O nível de significância usado foi 5%.
+
+**Regressão de Cox.** Avalia o efeito de várias variáveis ao mesmo tempo sobre o risco de óbito:
+
+$$
+h(t \mid x) = h_0(t)\,\exp\left(\beta_1\,\text{idade} + \beta_2\,\text{sexo} + \beta_3\,\text{ECOG}\right)
+$$
+
+Cada coeficiente gera uma **razão de riscos** (em inglês, *hazard ratio*), $\text{HR} = e^{\beta}$. Um HR menor que 1 indica menor risco de óbito, e maior que 1, maior risco. O ECOG entrou como variável numérica, então o HR vale para cada ponto a mais na escala. O modelo pressupõe que o efeito de cada variável é proporcional ao longo do tempo, o que foi verificado no fim do relatório.
+
+## Perfil dos pacientes
+
+```{r}
+tab_sexo <- dados %>% count(sexo) %>%
+  mutate(pct = br(n / sum(n) * 100), n = br(n, 0))
+kable(tab_sexo, align = "lrr", col.names = c("Sexo", "Pacientes", "%"))
+```
+
+```{r}
+tab_idade <- dados %>%
+  group_by(Sexo = sexo) %>%
+  summarise(n = n(), media = mean(age), dp = sd(age), mediana = median(age),
+            minimo = min(age), maximo = max(age), .groups = "drop") %>%
+  mutate(n = br(n, 0), media = br(media), dp = br(dp), mediana = br(mediana, 0),
+         minimo = br(minimo, 0), maximo = br(maximo, 0))
+kable(tab_idade, align = "lrrrrrr",
+      col.names = c("Sexo", "Pacientes", "Idade média", "Desvio padrão", "Mediana", "Mínima", "Máxima"))
+```
+
+```{r}
+tab_ecog <- dados %>%
+  mutate(ecog = ifelse(is.na(ph.ecog), "Não informado", paste("ECOG", ph.ecog))) %>%
+  count(ecog) %>%
+  mutate(pct = br(n / sum(n) * 100), n = br(n, 0))
+kable(tab_ecog, align = "lrr", col.names = c("Estado funcional", "Pacientes", "%"))
+```
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+ggplot(dados, aes(x = age, fill = sexo)) +
+  geom_histogram(binwidth = 5, color = "white") +
+  facet_wrap(~ sexo, ncol = 1) +
+  scale_fill_manual(values = cor_sexo, guide = "none") +
+  labs(x = "Idade (anos)", y = "Número de pacientes") +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+acomp <- data.frame(
+  Situação = c("Morreram durante o acompanhamento", "Vivos ao fim do acompanhamento (censurados)"),
+  Pacientes = br(c(sum(dados$obito == 1), sum(dados$obito == 0)), 0),
+  Pct = br(c(mean(dados$obito == 1), mean(dados$obito == 0)) * 100)
+)
+kable(acomp, align = "lrr", col.names = c("Situação", "Pacientes", "%"))
+```
+
+## Curvas de sobrevida
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.5
+s <- summary(fit_sexo, censored = TRUE)
+km <- data.frame(meses = s$time, surv = s$surv,
+                 sexo = sub("sexo=", "", as.character(s$strata)))
+km <- bind_rows(km, data.frame(meses = 0, surv = 1, sexo = c("Homens", "Mulheres")))
+km$sexo <- factor(km$sexo, levels = c("Homens", "Mulheres"))
+
+ggplot(km, aes(x = meses, y = surv, color = sexo)) +
+  geom_step(linewidth = 1.1) +
+  scale_color_manual(values = c("Homens" = "#12355B", "Mulheres" = "#E39A2F")) +
+  scale_y_continuous(labels = function(x) paste0(x * 100, "%"), limits = c(0, 1)) +
+  labs(x = "Meses desde a entrada no estudo", y = "Probabilidade de sobrevivência", color = "Sexo") +
+  theme_minimal(base_size = 13)
+```
+
+```{r}
+tab_med <- data.frame(
+  Grupo = c("Todos", "Homens", "Mulheres"),
+  Pacientes = br(c(med_geral["records"], med_sexo["sexo=Homens", "records"], med_sexo["sexo=Mulheres", "records"]), 0),
+  Obitos = br(c(med_geral["events"], med_sexo["sexo=Homens", "events"], med_sexo["sexo=Mulheres", "events"]), 0),
+  Mediana = br(c(med_geral["median"], med_sexo["sexo=Homens", "median"], med_sexo["sexo=Mulheres", "median"])),
+  Inferior = br(c(med_geral["0.95LCL"], med_sexo["sexo=Homens", "0.95LCL"], med_sexo["sexo=Mulheres", "0.95LCL"])),
+  Superior = br(c(med_geral["0.95UCL"], med_sexo["sexo=Homens", "0.95UCL"], med_sexo["sexo=Mulheres", "0.95UCL"]))
+)
+kable(tab_med, align = "lrrrrr",
+      col.names = c("Grupo", "Pacientes", "Óbitos", "Sobrevida mediana (meses)", "IC 95%: limite inferior", "IC 95%: limite superior"))
+```
+
+Probabilidade de estar vivo em 6 e em 12 meses:
+
+```{r}
+s2 <- summary(fit_sexo, times = c(6, 12))
+tab_t <- data.frame(
+  Sexo = sub("sexo=", "", as.character(s2$strata)),
+  Tempo = paste(s2$time, "meses"),
+  Prob = br(s2$surv * 100),
+  Lim_inf = br(s2$lower * 100),
+  Lim_sup = br(s2$upper * 100)
+)
+kable(tab_t, align = "llrrr",
+      col.names = c("Sexo", "Tempo", "Probabilidade de estar vivo (%)", "IC 95%: inferior (%)", "IC 95%: superior (%)"))
+```
+
+O teste log-rank comparando homens e mulheres deu estatística $\chi^2 =$ `r br(lr$chisq, 2)` com 1 grau de liberdade e valor-p `r fmt_p(p_lr)`.
+
+## Regressão de Cox
+
+```{r}
+nomes <- c(age = "Idade (por ano a mais)",
+           sexoMulheres = "Sexo: mulheres (comparadas aos homens)",
+           ph.ecog = "Estado funcional ECOG (por ponto a mais)")
+tab_cox <- data.frame(
+  Variavel = nomes[rownames(coefs)],
+  HR = br(ci[, "exp(coef)"], 2),
+  Lim_inf = br(ci[, "lower .95"], 2),
+  Lim_sup = br(ci[, "upper .95"], 2),
+  p = fmt_p(coefs[, "Pr(>|z|)"])
+)
+kable(tab_cox, row.names = FALSE, align = "lrrrr",
+      col.names = c("Variável", "Razão de riscos (HR)", "IC 95%: inferior", "IC 95%: superior", "Valor-p"))
+```
+
+O modelo usou `r cox$n` pacientes (os que têm todas as informações) e `r cox$nevent` óbitos.
+
+**Verificação do pressuposto.** O teste de riscos proporcionais não indicou violação no modelo como um todo (valor-p `r fmt_p(p_zph)`)`r ifelse(p_zph < 0.05, ", então os resultados devem ser lidos com cuidado", "")`.
+
+## Limitações
+
+- Os dados são de um estudo **observacional**, de pacientes de uma época e de centros específicos. A regressão mostra **associações**, não causas. Por exemplo, o resultado para o sexo não diz *por que* a sobrevida difere.
+- O estudo é pequeno (`r n_total` pacientes), e os intervalos de confiança são largos.
+- O ECOG foi tratado como variável numérica, o que supõe que cada ponto a mais tem o mesmo efeito. Há poucos pacientes com ECOG 3.
+- Pacientes com informação faltante (como o ECOG) ficaram fora do modelo.
+- Este é um **exemplo de análise**, não uma conclusão clínica: não deve orientar decisões de tratamento.
